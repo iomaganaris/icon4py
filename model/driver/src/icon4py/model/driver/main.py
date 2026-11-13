@@ -13,11 +13,12 @@ from typing import Annotated
 
 import typer
 
-from icon4py.model.common import model_backends, model_options
+from icon4py.model.common import model_backends
 from icon4py.model.common.decomposition import (
     definitions as decomposition_defs,
     mpi_decomposition as mpi_decomp,
 )
+from icon4py.model.common.utils import profiling
 from icon4py.model.driver import config as driver_config, driver, driver_utils
 
 
@@ -70,37 +71,40 @@ def main(
     generated, and the time integration is run.
     """
 
-    process_props = decomposition_defs.get_process_properties(
-        decomposition_defs.get_runtype(with_mpi=mpi_decomp.mpi4py is not None)
-    )
-    driver_utils.configure_logging(
-        logging_level=log_level,
-        print_distributed_debug_msg=print_distributed_debug_msg,
-        process_props=process_props,
-    )
+    with profiling.annotate("driver.setup_process_and_logging"):
+        process_props = decomposition_defs.get_process_properties(
+            decomposition_defs.get_runtype(with_mpi=mpi_decomp.mpi4py is not None)
+        )
+        driver_utils.configure_logging(
+            logging_level=log_level,
+            print_distributed_debug_msg=print_distributed_debug_msg,
+            process_props=process_props,
+        )
 
-    config = driver_config.read_experiment_config_from_yaml(config_file_path)
+    with profiling.annotate("driver.read_config"):
+        config = driver_config.read_experiment_config_from_yaml(config_file_path)
 
-    backend = model_options.customize_backend(
-        program=None,
-        backend=driver_utils.get_backend_from_name(icon4py_backend),
-        backend_config=config.driver.backend_config,
-    )
-    allocator = model_backends.get_allocator(backend)
+    # Kept as a `BackendLike`: every program builds its own concrete backend from it,
+    # with the options `model_options.get_options` selects for the program's name.
+    with profiling.annotate("driver.setup_backend"):
+        backend = driver_utils.get_backend_from_name(icon4py_backend)
+        allocator = model_backends.get_allocator(backend)
 
-    grid_manager = driver_utils.create_grid_manager(
-        grid_file_path=grid_file_path,
-        vertical_grid_config=config.vertical_grid,
-        allocator=allocator,
-        process_props=process_props,
-    )
+    with profiling.annotate("driver.create_grid_manager"):
+        grid_manager = driver_utils.create_grid_manager(
+            grid_file_path=grid_file_path,
+            vertical_grid_config=config.vertical_grid,
+            allocator=allocator,
+            process_props=process_props,
+        )
 
-    driver.run_driver(
-        config=config,
-        grid_manager=grid_manager,
-        process_props=process_props,
-        backend=backend,
-    )
+    with profiling.annotate("driver.run_driver"):
+        driver.run_driver(
+            config=config,
+            grid_manager=grid_manager,
+            process_props=process_props,
+            backend=backend,
+        )
 
 
 if __name__ == "__main__":

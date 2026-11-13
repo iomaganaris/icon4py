@@ -9,6 +9,7 @@ import functools
 import logging
 from collections.abc import Callable
 from typing import Any
+import os
 
 import dace
 import gt4py.next as gtx
@@ -16,10 +17,20 @@ import gt4py.next.typing as gtx_typing
 from gt4py.next import backend as gtx_backend
 from gt4py.next.program_processors.runners.dace import transformations as gtx_transformations
 
-from icon4py.model.common import backend_configuration as backend_cfg, model_backends
+from icon4py.model.common import backend_configuration as backend_cfg, dimension, model_backends
 
 
 log = logging.getLogger(__name__)
+
+# Warnings that are logged once per process instead of once per compiled program.
+_emitted_warnings: set[str] = set()
+
+_WORKSPACE_SIZE_WARNING = (
+    "ICON4PY_BACKEND_WORKSPACE_SIZE is not set: DaCe programs on AMD GPUs fall back to "
+    "per-program persistent transients (no GPU memory pool), which increases memory usage "
+    "and may be slower than a shared external workspace, since runtime allocations are "
+    "expensive on AMD GPUs. Set ICON4PY_BACKEND_WORKSPACE_SIZE=<bytes> to enable it."
+)
 
 
 def dict_values_to_list(d: dict[str, Any]) -> dict[str, list]:
@@ -34,14 +45,81 @@ def _dace_remove_access_node_copies(sdfg: dace.SDFG) -> None:
     )
 
 
+def _set_program_specific_dace_options(
+    program_name: str,
+    device: model_backends.DeviceType | None,
+    backend_descriptor: model_backends.BackendDescriptor,
+    optimization_args: dict[str, Any],
+    optimization_hooks: dict[Any, Any],
+) -> None:
+    if program_name in (
+        "vertically_implicit_solver_at_corrector_step",
+        "vertically_implicit_solver_at_predictor_step",
+    ):
+        # Enable pass that removes access node (next_w) copies for vertically implicit solver programs
+        optimization_hooks.setdefault(
+            gtx_transformations.GT4PyAutoOptHook.TopLevelDataFlowStep,
+            _dace_remove_access_node_copies,
+        )
+        optimization_args.setdefault("scan_loop_unrolling", True)
+        optimization_args.setdefault("scan_loop_unrolling_factor", 0)
+        optimization_args.setdefault("fuse_scan_inputs", True)
+        optimization_args.setdefault("scan_fusion_scope", "field_operator")
+        print("Enable vertically implicit solver optimizations for program:", program_name)
+    # TODO(havogt): Eventually the option `use_zero_origin` should be removed and the default behavior should be `use_zero_origin=False`.
+    # We keep it `True` for 'compute_rho_theta_pgrad_and_update_vn' as performance drops,
+    # due to it falling into a less optimized code generation (on santis).
+    if program_name == "compute_rho_theta_pgrad_and_update_vn":
+        backend_descriptor["use_zero_origin"] = True
+        optimization_args.setdefault("vertical_split_allow_shared_data", True)
+        optimization_args.setdefault("vertical_split_shared_data_dimension", dimension.KDim)
+    if program_name == "graupel_run":
+        optimization_args["fuse_tasklets"] = True
+        if device != model_backends.DeviceType.ROCM:
+            optimization_args["gpu_maxnreg"] = 80
+            optimization_args["gpu_block_size_2d"] = (64, 6)
+
+
+def _set_device_specific_dace_options(
+    device: model_backends.DeviceType | None,
+    backend_config: backend_cfg.BackendConfig | None,
+    optimization_args: dict[str, Any],
+) -> None:
+    if device == model_backends.DeviceType.ROCM:
+        if not (backend_config is not None and backend_config.workspace_size > 0):
+            # Only needed when no external workspace is configured (neither via
+            # the driver's 'backend_config' nor ICON4PY_BACKEND_WORKSPACE_SIZE);
+            # the external workspace already avoids the runtime allocation overhead.
+            optimization_args["transient_memory_mode"] = (
+                gtx_transformations.TransientMemoryMode.PERSISTENT
+            )
+            if _WORKSPACE_SIZE_WARNING not in _emitted_warnings:
+                _emitted_warnings.add(_WORKSPACE_SIZE_WARNING)
+                log.warning(_WORKSPACE_SIZE_WARNING)
+        # AMD MI300A: (256,1,1) for 2D maps gives ~20% speedup on the solver.
+        # All threads on Cell dimension maximizes coalescing on MI300A.
+        optimization_args.setdefault("gpu_block_size_2d", (256, 1, 1))
+        # Setting a block size of (256,1,1) for 1D maps doesn't give a significant
+        # speedup on MI300A but it doesn't hurt either
+        optimization_args.setdefault("gpu_block_size_1d", (256, 1, 1))
+        # Vertical blocking with length 4 is adding ~12% speedup on MI300A for dycore
+        optimization_args["blocking_dims"] = list(dimension.vertical_dims())
+        optimization_args["blocking_size"] = 4
+        optimization_args["blocking_only_if_independent_nodes"] = False
+    elif device == model_backends.DeviceType.CUDA:
+        optimization_args.setdefault("gpu_block_size_2d", (32, 8, 1))
+        optimization_args.setdefault("gpu_block_size_1d", (256, 1, 1))
+
+
 def get_dace_options(
     program_name: str,
     backend_config: backend_cfg.BackendConfig | None,
     **backend_descriptor: Any,
 ) -> model_backends.BackendDescriptor:
     device = backend_descriptor.get("device") or model_backends.CPU
-    optimization_args = backend_descriptor.get("optimization_args", {})
-    optimization_hooks = optimization_args.get("optimization_hooks", {})
+    # A caller may reuse the descriptor for programs with different options.
+    optimization_args = dict(backend_descriptor.get("optimization_args", {}))
+    optimization_hooks = dict(optimization_args.get("optimization_hooks", {}))
 
     if backend_config is not None:
         # The workspace memory allows to avoid the overhead of runtime allocations,
@@ -54,31 +132,15 @@ def get_dace_options(
             gtx_transformations.TransientMemoryMode.EXTERNAL
         )
 
-    if program_name in [
-        "vertically_implicit_solver_at_corrector_step",
-        "vertically_implicit_solver_at_predictor_step",
-    ]:
-        if gtx_transformations.GT4PyAutoOptHook.TopLevelDataFlowStep not in optimization_hooks:
-            # Enable pass that removes access node (next_w) copies for vertically implicit solver programs
-            optimization_hooks[gtx_transformations.GT4PyAutoOptHook.TopLevelDataFlowStep] = (
-                _dace_remove_access_node_copies
-            )
-        if "scan_loop_unrolling" not in optimization_args:
-            optimization_args["scan_loop_unrolling"] = True
-        if "scan_loop_unrolling_factor" not in optimization_args:
-            optimization_args["scan_loop_unrolling_factor"] = 0
-    # TODO(havogt): Eventually the option `use_zero_origin` should be removed and the default behavior should be `use_zero_origin=False`.
-    # We keep it `True` for 'compute_rho_theta_pgrad_and_update_vn' as performance drops,
-    # due to it falling into a less optimized code generation (on santis).
-    if program_name == "compute_rho_theta_pgrad_and_update_vn":
-        backend_descriptor["use_zero_origin"] = True
-    if program_name == "graupel_run":
-        optimization_args["fuse_tasklets"] = True
-        if device != model_backends.DeviceType.ROCM:
-            optimization_args["gpu_maxnreg"] = 80
-            optimization_args["gpu_block_size_2d"] = (64, 6)
-        optimization_args["gpu_memory_pool"] = False
-        optimization_args["make_persistent"] = True
+    _set_program_specific_dace_options(
+        program_name, device, backend_descriptor, optimization_args, optimization_hooks
+    )
+    _set_device_specific_dace_options(
+        device,
+        backend_config=backend_config,
+        optimization_args=optimization_args,
+    )
+
     if optimization_hooks:
         optimization_args["optimization_hooks"] = optimization_hooks
     if optimization_args:
@@ -109,6 +171,25 @@ def get_options(
     return backend_descriptor
 
 
+def with_backend_config(
+    backend: gtx_typing.Backend
+    | model_backends.DeviceType
+    | model_backends.BackendDescriptor
+    | None,
+    backend_config: backend_cfg.BackendConfig | None,
+) -> gtx_typing.Backend | model_backends.DeviceType | model_backends.BackendDescriptor | None:
+    """`backend` with `backend_config` attached, for `customize_backend` to use for every program.
+
+    A concrete backend (or `None` for embedded) is already configured and is returned as is.
+    """
+    if backend is None or isinstance(backend, gtx_backend.Backend) or backend_config is None:
+        return backend
+    backend_descriptor = (
+        {"device": backend} if isinstance(backend, model_backends.DeviceType) else dict(backend)
+    )
+    return {**backend_descriptor, "backend_config": backend_config}
+
+
 def customize_backend(
     program: gtx_typing.Program | gtx.typing.FieldOperator | None,
     backend: gtx_typing.Backend
@@ -117,7 +198,15 @@ def customize_backend(
     | None,
     backend_config: backend_cfg.BackendConfig | None = None,
 ) -> gtx_typing.Backend | None:
-    backend_config = backend_config or backend_cfg.backend_config_from_env()
+    """
+    Build the concrete backend for `program` from a `BackendLike`.
+
+    A descriptor (or device) is customized with the options that `get_options` selects for
+    the program's name; a concrete backend (or `None` for embedded) is returned as is.
+    The descriptor may carry the `BackendConfig` under the 'backend_config' key, so that it
+    travels with the descriptor to every program; an explicit `backend_config` argument
+    takes precedence, and 'ICON4PY_BACKEND_WORKSPACE_SIZE' is the fallback.
+    """
     program_name = program.__name__ if program is not None else ""
     if backend is None or isinstance(backend, gtx_backend.Backend):
         backend_name = backend.name if backend is not None else "embedded"
@@ -125,7 +214,13 @@ def customize_backend(
         return backend  # type: ignore[return-value]
 
     backend_descriptor = (
-        {"device": backend} if isinstance(backend, model_backends.DeviceType) else backend
+        {"device": backend}
+        if isinstance(backend, model_backends.DeviceType)
+        else dict(backend)  # don't modify the caller's descriptor
+    )
+    descriptor_backend_config = backend_descriptor.pop("backend_config", None)
+    backend_config = (
+        backend_config or descriptor_backend_config or backend_cfg.backend_config_from_env()
     )
     backend_descriptor = get_options(
         program_name, backend_config=backend_config, **backend_descriptor
@@ -150,6 +245,17 @@ def customize_backend(
         f"Using custom backend '{custom_backend.name}' for '{program_name}' with options: {logged_options}."
     )
     return custom_backend
+
+
+def with_backend[P: (gtx_typing.Program, gtx.typing.FieldOperator)](
+    program: P,
+    backend: gtx_typing.Backend
+    | model_backends.DeviceType
+    | model_backends.BackendDescriptor
+    | None,
+) -> P:
+    """`program` with the backend that `customize_backend` builds for it from `backend`."""
+    return program.with_backend(customize_backend(program, backend))  # type: ignore[return-value]
 
 
 def setup_program(

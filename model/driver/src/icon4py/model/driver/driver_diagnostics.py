@@ -23,7 +23,7 @@ from typing import Final, NamedTuple, Self
 import gt4py.next as gtx
 import xarray as xr
 
-from icon4py.model.common import dimension as dims, type_alias as ta
+from icon4py.model.common import dimension as dims, model_backends, model_options, type_alias as ta
 from icon4py.model.common.grid import base as grid_base, horizontal as h_grid
 from icon4py.model.common.interpolation import interpolation_attributes as intp_attr
 from icon4py.model.common.interpolation.stencils import edge_2_cell_vector_rbf_interpolation as rbf
@@ -97,7 +97,7 @@ class DiagnosticsComputer:
         self,
         *,
         grid: grid_base.Grid,
-        backend: gtx.typing.Backend | None,
+        backend: model_backends.BackendLike,
         variables: Collection[str],
         metrics: factory.FieldSource,
         interpolation: factory.FieldSource,
@@ -110,7 +110,6 @@ class DiagnosticsComputer:
             )
         self._variables = requested
         self._grid = grid
-        self._backend = backend
         self._num_levels = grid.num_levels
         cell_domain = h_grid.domain(dims.CellDim)
         self._end_cell_end = grid.end_index(cell_domain(h_grid.Zone.END))
@@ -121,7 +120,11 @@ class DiagnosticsComputer:
 
         def _zero_full() -> gtx.Field:
             return data_alloc.zero_field(
-                grid, dims.CellDim, dims.KDim, dtype=ta.wpfloat, allocator=backend
+                grid,
+                dims.CellDim,
+                dims.KDim,
+                dtype=ta.wpfloat,
+                allocator=model_backends.get_allocator(backend),
             )
 
         # stands in for every inactive tracer species (read only, so one buffer serves all)
@@ -131,6 +134,27 @@ class DiagnosticsComputer:
 
         # static inputs, fetched only for the programs some variable needs
         programs = _Programs.needed_by(requested)
+        # bound once, and only for the programs some variable needs: `compute` runs on
+        # every output step
+        self._compute_virtual_temperature_and_temperature = (
+            model_options.with_backend(
+                compute_temperature.compute_virtual_temperature_and_temperature, backend
+            )
+            if programs.temperature
+            else None
+        )
+        self._edge_2_cell_vector_rbf_interpolation = (
+            model_options.with_backend(rbf.edge_2_cell_vector_rbf_interpolation, backend)
+            if programs.winds
+            else None
+        )
+        self._compute_surface_and_hydrostatic_pressure = (
+            model_options.with_backend(
+                compute_pressure.compute_surface_and_hydrostatic_pressure, backend
+            )
+            if programs.pressure
+            else None
+        )
         self._ddqz_z_full: gtx.Field | None = (
             metrics.get(metrics_attr.DDQZ_Z_FULL) if programs.pressure else None
         )
@@ -167,13 +191,13 @@ class DiagnosticsComputer:
                 f"Diagnostic output variables not configured for this computer: "
                 f"{', '.join(sorted(unknown))}."
             )
-        backend = self._backend
         num_levels = self._num_levels
         end_cell_end = self._end_cell_end
         programs = _Programs.needed_by(requested)
 
         if programs.temperature:
-            compute_temperature.compute_virtual_temperature_and_temperature.with_backend(backend)(
+            assert self._compute_virtual_temperature_and_temperature is not None
+            self._compute_virtual_temperature_and_temperature(
                 qv=self._tracer_or_zero(tracer_state.qv),
                 qc=self._tracer_or_zero(tracer_state.qc),
                 qi=self._tracer_or_zero(tracer_state.qi),
@@ -192,8 +216,9 @@ class DiagnosticsComputer:
             )
 
         if programs.winds:
+            assert self._edge_2_cell_vector_rbf_interpolation is not None
             assert self._rbf_vec_coeff_c1 is not None and self._rbf_vec_coeff_c2 is not None
-            rbf.edge_2_cell_vector_rbf_interpolation.with_backend(backend)(
+            self._edge_2_cell_vector_rbf_interpolation(
                 p_e_in=prognostic_state.vn,
                 ptr_coeff_1=self._rbf_vec_coeff_c1,
                 ptr_coeff_2=self._rbf_vec_coeff_c2,
@@ -207,8 +232,9 @@ class DiagnosticsComputer:
             )
 
         if programs.pressure:
+            assert self._compute_surface_and_hydrostatic_pressure is not None
             assert self._ddqz_z_full is not None
-            compute_pressure.compute_surface_and_hydrostatic_pressure.with_backend(backend)(
+            self._compute_surface_and_hydrostatic_pressure(
                 exner=prognostic_state.exner,
                 virtual_temperature=diagnostic_state.virtual_temperature,
                 ddqz_z_full=self._ddqz_z_full,

@@ -47,8 +47,6 @@ from icon4py.model.common.utils import data_allocation as data_alloc
 if TYPE_CHECKING:
     from collections.abc import Iterator, Mapping
 
-    import gt4py.next.typing as gtx_typing
-
     from icon4py.model.common.grid import base as base_grid
     from icon4py.model.common.states import (
         diagnostic_state,
@@ -104,10 +102,10 @@ class PhysicsState:
         metrics: factory.FieldSource,
         process_props: decomposition.ProcessProperties,
         decomposition_info: decomposition.DecompositionInfo,
-        backend: gtx_typing.Backend | None = None,
+        backend: model_backends.BackendLike = None,
     ) -> None:
         self._grid = grid
-        self._allocator = model_backends.get_allocator(backend)
+        self._backend = backend
         self._exchange = decomposition.create_exchange(process_props, decomposition_info)
         num_cells = grid.num_cells
         num_levels = grid.num_levels
@@ -163,7 +161,7 @@ class PhysicsState:
         # output domain, so the half-level result lands on model levels first and
         # compute_surface_and_hydrostatic_pressure copies it up (see that program).
         self._pressure_ifc_on_model_levels = data_alloc.zero_field(
-            grid, dims.CellDim, dims.KDim, allocator=self._allocator
+            grid, dims.CellDim, dims.KDim, allocator=model_backends.get_allocator(backend)
         )
 
         # ``update``: field += dt * tendency in place, on full and half levels
@@ -225,10 +223,10 @@ class PhysicsState:
 
         # Scratch buffers — allocated once
         self._virtual_temperature_tendency = data_alloc.zero_field(
-            grid, dims.CellDim, dims.KDim, allocator=self._allocator
+            grid, dims.CellDim, dims.KDim, allocator=model_backends.get_allocator(backend)
         )
         self._vn_tendency = data_alloc.zero_field(
-            grid, dims.EdgeDim, dims.KDim, allocator=self._allocator
+            grid, dims.EdgeDim, dims.KDim, allocator=model_backends.get_allocator(backend)
         )
 
         # Pointers into the model state — bound by every compute_diagnostics call
@@ -413,7 +411,7 @@ class PhysicsState:
                     "which are needed to allocate its buffer."
                 )
             buffers[name] = data_alloc.zero_field(
-                self._grid, *props.dims, allocator=self._allocator
+                self._grid, *props.dims, allocator=model_backends.get_allocator(self._backend)
             )
             metadata[name] = props
         self._process_diagnostics[process_name] = buffers
@@ -562,8 +560,8 @@ class Tendencies:
     the components directly into the buffers the ``PhysicsState`` allocates for them.
     """
 
-    def __init__(self, *, backend: gtx_typing.Backend | None = None) -> None:
-        self._allocator = model_backends.get_allocator(backend)
+    def __init__(self, *, backend: model_backends.BackendLike = None) -> None:
+        self._backend = backend
         self._sums: dict[str, gtx.Field] = {}
 
     @property
@@ -593,6 +591,8 @@ class Tendencies:
             field = outputs[name]
             if (buffer := self._sums.get(name)) is None:
                 buffer = self._sums[name] = gtx.zeros(
-                    field.domain, dtype=field.dtype, allocator=self._allocator
+                    field.domain,
+                    dtype=field.dtype,
+                    allocator=model_backends.get_allocator(self._backend),
                 )
             buffer.ndarray[...] += field.ndarray  # type: ignore[index] # NDArrayObject Protocol doesn't support this
