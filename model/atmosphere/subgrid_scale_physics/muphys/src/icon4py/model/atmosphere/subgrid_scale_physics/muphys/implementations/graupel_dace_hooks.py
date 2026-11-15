@@ -272,7 +272,7 @@ def _graupel_run_self_copy_removal_inside_if_stmt(  # noqa: PLR0912, PLR0915 [to
     assert len(list(br[1] for br in if_region.branches if br[0] is None)) == 1
     else_br = next(br[1] for br in if_region.branches if br[0] is None)
     assert isinstance(else_br.start_block, dace.SDFGState)
-    assert len(if_region.out_degree(else_br.start_block)) == 0
+    assert else_br.out_degree(else_br.start_block) == 0
     else_st = else_br.start_block
     src_nodes = [node for node in else_st.source_nodes() if isinstance(node, dace_nodes.AccessNode)]
 
@@ -422,58 +422,75 @@ def _graupel_run_self_copy_removal_inside_if_stmt(  # noqa: PLR0912, PLR0915 [to
         if_region.remove_branch(else_br)
 
 
-def remove_self_copy_inside_scan(sdfg: dace.SDFG) -> None:
-    assert len(sdfg.states()) == 1
-    st = sdfg.states()[0]
-    assert (
-        len(
-            list(
-                node
-                for node in st.nodes()
-                if isinstance(node, dace_nodes.NestedSDFG) and node.label.startswith("scan_")
-            )
+def _find_scan_compute_and_update_states(
+    scan_sdfg: dace.SDFG,
+) -> tuple[dace.SDFGState, dace.SDFGState] | None:
+    """Return the `(scan_compute, scan_update)` states of the scan loop body.
+
+    Returns `None` if the scan was not lowered as a loop region containing exactly
+    one compute and one update state (e.g. gt4py 1.2.4 inlines the if-statements
+    as `ConditionalBlock`s into the loop body).
+    Explicit checks are used instead of `assert` because the driver may run with
+    `PYTHONOPTIMIZE`, which strips asserts.
+    """
+    loop_regions = [
+        node for node in scan_sdfg.nodes() if isinstance(node, dace_sdfg.state.LoopRegion)
+    ]
+    if len(loop_regions) != 1:
+        return None
+    loop_body = loop_regions[0].nodes()
+    if len(loop_body) != 2 or not all(isinstance(node, dace.SDFGState) for node in loop_body):
+        return None
+    compute_states = [st for st in loop_body if st.label.startswith("scan_compute")]
+    update_states = [st for st in loop_body if st.label.startswith("scan_update")]
+    if len(compute_states) != 1 or len(update_states) != 1:
+        return None
+    if not scan_sdfg.nodes()[-1].label.startswith("scan_last_level"):
+        return None
+    return compute_states[0], update_states[0]
+
+
+def remove_self_copy_inside_scan(sdfg: dace.SDFG) -> None:  # noqa: PLR0912, PLR0915 [too-many-branches, too-many-statements]
+    states = list(sdfg.states())
+    if len(states) != 1:
+        print(
+            f"Skipping graupel self-copy removal: expected 1 top-level state, found {len(states)}"
         )
-        == 1
-    )
-    scan_nsdfg_node = next(
+        return
+    st = states[0]
+    scan_nsdfg_nodes = [
         node
         for node in st.nodes()
         if isinstance(node, dace_nodes.NestedSDFG) and node.label.startswith("scan_")
-    )
-    scan_sdfg = scan_nsdfg_node.sdfg
-    assert len(scan_sdfg.nodes()) == 3
-    assert isinstance(scan_sdfg.nodes()[1], dace_sdfg.state.LoopRegion)
-    loop_regions = [
-        scan_sdfg_node
-        for scan_sdfg_node in scan_sdfg.nodes()
-        if isinstance(scan_sdfg_node, dace_sdfg.state.LoopRegion)
     ]
-    assert len(loop_regions) == 1
-    scan_loop = loop_regions[0]
-    assert len(scan_loop.nodes()) == 2 and all(
-        isinstance(node, dace.SDFGState) for node in scan_loop.nodes()
-    )
-    if scan_loop.nodes()[0].label.startswith("scan_compute"):
-        assert scan_loop.nodes()[1].label.startswith("scan_update")
-        scan_compute_st, scan_update_st = scan_loop.nodes()
-    else:
-        assert scan_loop.nodes()[0].label.startswith("scan_update")
-        scan_update_st, scan_compute_st = scan_loop.nodes()
-
-    if_stmt_nodes = [
-        node
-        for node in scan_compute_st.nodes()
-        if isinstance(node, dace_nodes.NestedSDFG) and node.label.startswith("if_stmt_")
-    ]
-    for if_stmt_node in if_stmt_nodes:
-        _graupel_run_self_copy_removal_inside_if_stmt(
-            sdfg=sdfg,
-            state=st,
-            scan_node=scan_nsdfg_node,
-            scan_compute_st=scan_compute_st,
-            scan_update_st=scan_update_st,
-            if_stmt_node=if_stmt_node,
+    if len(scan_nsdfg_nodes) != 1:
+        print(
+            f"Skipping graupel self-copy removal: expected 1 scan node, found {len(scan_nsdfg_nodes)}"
         )
+        return
+    scan_nsdfg_node = scan_nsdfg_nodes[0]
+
+    scan_states = _find_scan_compute_and_update_states(scan_nsdfg_node.sdfg)
+    if scan_states is None:
+        print(
+            f"Skipping self-copy removal inside '{scan_nsdfg_node.label}': unexpected scan loop structure"
+        )
+    else:
+        scan_compute_st, scan_update_st = scan_states
+        if_stmt_nodes = [
+            node
+            for node in scan_compute_st.nodes()
+            if isinstance(node, dace_nodes.NestedSDFG) and node.label.startswith("if_stmt_")
+        ]
+        for if_stmt_node in if_stmt_nodes:
+            _graupel_run_self_copy_removal_inside_if_stmt(
+                sdfg=sdfg,
+                state=st,
+                scan_node=scan_nsdfg_node,
+                scan_compute_st=scan_compute_st,
+                scan_update_st=scan_update_st,
+                if_stmt_node=if_stmt_node,
+            )
 
     for input_access_nodes in ["te", "q_in_2", "q_in_3", "q_in_4", "q_in_5"]:
         all_maps_with_accessnode_input = [
@@ -491,43 +508,79 @@ def remove_self_copy_inside_scan(sdfg: dace.SDFG) -> None:
                 for map_node in st.scope_subgraph(map_with_if).nodes()
             )
         ]
-        assert len(all_maps_with_accessnode_input_and_if_stmt) == 1
+        # Explicit checks instead of `assert`: the driver may run with `PYTHONOPTIMIZE`.
+        skip_msg = f"Skipping self-copy removal for '{input_access_nodes}'"
+        if len(all_maps_with_accessnode_input_and_if_stmt) != 1:
+            print(
+                f"{skip_msg}: expected 1 map with if_stmt, found {len(all_maps_with_accessnode_input_and_if_stmt)}"
+            )
+            continue
         map_with_accessnode_input_and_if_stmt = all_maps_with_accessnode_input_and_if_stmt[0]
         nsdfg_if_stmt_with_accessnode = next(
             node
             for node in st.scope_subgraph(map_with_accessnode_input_and_if_stmt).nodes()
             if isinstance(node, dace_nodes.NestedSDFG)
         )
-        nsdfg_conditional_block = nsdfg_if_stmt_with_accessnode.sdfg.nodes()[0]
-        else_branch = nsdfg_conditional_block.branches[1][1]
+        if_stmt_sdfg = nsdfg_if_stmt_with_accessnode.sdfg
+        if len(if_stmt_sdfg.nodes()) != 1 or not isinstance(
+            if_stmt_sdfg.nodes()[0], dace_sdfg.state.ConditionalBlock
+        ):
+            print(f"{skip_msg}: unexpected structure of '{nsdfg_if_stmt_with_accessnode.label}'")
+            continue
+        nsdfg_conditional_block = if_stmt_sdfg.nodes()[0]
+        else_branches = [br for cond, br in nsdfg_conditional_block.branches if cond is None]
+        if len(else_branches) != 1 or len(nsdfg_if_stmt_with_accessnode.out_connectors) != 1:
+            print(f"{skip_msg}: unexpected structure of '{nsdfg_if_stmt_with_accessnode.label}'")
+            continue
+        else_branch = else_branches[0]
         else_branch_state = else_branch.nodes()[0]
-        assert len(nsdfg_if_stmt_with_accessnode.out_connectors.keys()) == 1
         nsdfg_if_stmt_out_connector = next(
             iter(nsdfg_if_stmt_with_accessnode.out_connectors.keys())
         )
-        output_edges = [
-            edge
-            for edge in st.out_edges_by_connector(
-                nsdfg_if_stmt_with_accessnode, nsdfg_if_stmt_out_connector
-            )
-        ]
-        assert len(output_edges) == 1
+        output_edges = list(
+            st.out_edges_by_connector(nsdfg_if_stmt_with_accessnode, nsdfg_if_stmt_out_connector)
+        )
+        if len(output_edges) != 1:
+            print(f"{skip_msg}: expected 1 output edge, found {len(output_edges)}")
+            continue
         output_edge = output_edges[0]
         intermediate_an = output_edge.dst
-        assert isinstance(intermediate_an, dace_nodes.AccessNode)
+        if not (
+            isinstance(intermediate_an, dace_nodes.AccessNode)
+            and intermediate_an.desc(sdfg).transient
+            and st.in_degree(intermediate_an) == 1
+            and st.out_degree(intermediate_an) == 1
+        ):
+            print(f"{skip_msg}: the if_stmt output is not a single-use transient")
+            continue
         out_edge_of_inter_an = st.out_edges(intermediate_an)[0]
         dst_out_edge_of_inter_an = out_edge_of_inter_an.dst
-        assert isinstance(dst_out_edge_of_inter_an, dace_nodes.MapExit)
-        out_edges_of_map_exit = [
-            oedge_map_exit
-            for oedge_map_exit in st.out_edges_by_connector(
+        if not isinstance(dst_out_edge_of_inter_an, dace_nodes.MapExit):
+            print(f"{skip_msg}: the if_stmt output is not written to the map exit")
+            continue
+        out_edges_of_map_exit = list(
+            st.out_edges_by_connector(
                 dst_out_edge_of_inter_an, "OUT_" + out_edge_of_inter_an.dst_conn[3:]
             )
-        ]
-        assert len(out_edges_of_map_exit) == 1
-        out_edge_of_map_exit = out_edges_of_map_exit[0]
-        dst_out_edge_of_map_exit = out_edge_of_map_exit.dst
-        assert isinstance(dst_out_edge_of_map_exit, dace_nodes.AccessNode)
+        )
+        if len(out_edges_of_map_exit) != 1 or not isinstance(
+            out_edges_of_map_exit[0].dst, dace_nodes.AccessNode
+        ):
+            print(f"{skip_msg}: unexpected map exit output")
+            continue
+        # Writing the if_stmt output directly into the outer array is only valid if the
+        # inner data descriptor is equivalent to it. DaCe>=2.0 rejects a `Scalar` connected
+        # to an `Array`, which is how gt4py>=1.2.4 lowers the if_stmt output.
+        if not if_stmt_sdfg.arrays[nsdfg_if_stmt_out_connector].is_equivalent(
+            sdfg.arrays[out_edge_of_inter_an.data.data],
+            symbol_mapping=dace_sym.symbol_replacements(
+                nsdfg_if_stmt_with_accessnode.symbol_mapping
+            ),
+        ):
+            print(
+                f"{skip_msg}: inner descriptor of '{nsdfg_if_stmt_with_accessnode.label}' is not equivalent to '{out_edge_of_inter_an.data.data}'"
+            )
+            continue
         new_memlet = dace.Memlet(
             data=out_edge_of_inter_an.data.data,
             subset=copy.deepcopy(out_edge_of_inter_an.data.subset),
@@ -543,7 +596,7 @@ def remove_self_copy_inside_scan(sdfg: dace.SDFG) -> None:
         new_output_edge.data.allow_oob = True
         st.remove_edge(out_edge_of_inter_an)
         st.remove_node(intermediate_an)
-        sdfg.arrays.pop(intermediate_an.data)
+        sdfg.remove_data(intermediate_an.data, validate=False)
         if (
             "else_body" in else_branch.name
             and len(else_branch_state.nodes()) == 2
@@ -560,8 +613,13 @@ def remove_self_copy_inside_scan(sdfg: dace.SDFG) -> None:
 
 
 def rename_intermediate_access_nodes(sdfg: dace.SDFG) -> None:
-    assert len(sdfg.states()) == 1
-    st: dace.SDFGState = sdfg.states()[0]
+    states = list(sdfg.states())
+    if len(states) != 1:
+        print(
+            f"Skipping graupel access node renaming: expected 1 top-level state, found {len(states)}"
+        )
+        return
+    st: dace.SDFGState = states[0]
     access_node_renaming_dict = {
         "q_out_2": "q_in_2",
         "q_out_3": "q_in_3",
@@ -569,6 +627,14 @@ def rename_intermediate_access_nodes(sdfg: dace.SDFG) -> None:
         "q_out_5": "q_in_5",
         "t_out": "te",
     }
+    missing = [
+        name
+        for name in (*access_node_renaming_dict.keys(), *access_node_renaming_dict.values())
+        if name not in sdfg.arrays
+    ]
+    if missing:
+        print(f"Skipping graupel access node renaming: data {missing} not found in the SDFG")
+        return
 
     def _update_repl_impl(
         repl: dict[str, str],
