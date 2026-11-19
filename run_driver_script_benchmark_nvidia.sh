@@ -1,7 +1,7 @@
 #!/usr/bin/bash
 #SBATCH --job-name=init_opt_icon4py_warm_bubble
 #SBATCH --account=csstaff
-#SBATCH --nodes=2
+#SBATCH --nodes=4
 #SBATCH --ntasks-per-node=4
 #SBATCH --gpus-per-node=4
 #SBATCH --cpus-per-task=64
@@ -9,6 +9,7 @@
 #SBATCH --time=04:00:00
 #SBATCH --uenv=icon/26.7
 #SBATCH --view=default
+##SBATCH --uenv-passthrough=use
 
 source $(pwd)/.venv/bin/activate || { echo "Venv activation failed"; exit 1; }
 
@@ -42,7 +43,7 @@ export GT4PY_ADD_GPU_TRACE_MARKERS=1
 export INPUT_GRID=/capstor/scratch/cscs/cong/icon4py/testdata/grids/torus_100000mx100000m_res100m/torus_100000mx100000m_res100m.nc
 # export INPUT_GRID=/capstor/scratch/cscs/cong/icon4py/testdata/grids/torus_100000mx100000m_res500m/torus_100000mx100000m_res500m.nc
 # export INPUT_GRID=/capstor/scratch/cscs/cong/icon4py/testdata/grids/torus_100000mx100000m_res5000m/torus_100000mx100000m_res5000m.nc
-export CONFIG_FILE=$(pwd)/warm_bubble.yaml
+export CONFIG_FILE=$(pwd)/warm_bubble_noIO.yaml
 export ICON4PY_DRIVER_LOGGING_LEVEL="warning"
 GIBS_EXTERNAL=48
 export ICON4PY_BACKEND_WORKSPACE_SIZE=$((${GIBS_EXTERNAL}*1073741824)) # GIBS_EXTERNAL Gib external workspace storage per device
@@ -51,13 +52,15 @@ if [[ ! -d ${GT4PY_BUILD_CACHE_DIR} ]]; then
     srun --cpu-bind=cores --gres-flags=allow-task-sharing bash -c 'export CUDA_VISIBLE_DEVICES=$SLURM_LOCALID; export CUPY_CACHE_DIR=$(pwd)/cupy_cache/rank_$SLURM_PROCID; $(pwd)/.venv/bin/python $(pwd)/model/driver/src/icon4py/model/driver/main.py --config-file-path ${CONFIG_FILE} --grid-file-path $INPUT_GRID --icon4py-backend dace_gpu --log-level warning; true'
 fi
 
-NSYS_REPORT_DIR="nsys_reports"
+export NSYS_REPORT_DIR="nsys_reports_600steps"
 mkdir -p ${NSYS_REPORT_DIR}
 export ICON4PY_PROFILE_MARKERS=nvtx
-srun --cpu-bind=cores --gres-flags=allow-task-sharing bash -c 'export CUDA_VISIBLE_DEVICES=$SLURM_LOCALID; export CUPY_CACHE_DIR=$(pwd)/cupy_cache/rank_$SLURM_PROCID; \
+export GT4PY_BUILD_JOBS_MODE=thread
+srun --cpu-bind=cores --gres-flags=allow-task-sharing bash --noprofile -c 'export CUDA_VISIBLE_DEVICES=$SLURM_LOCALID; export CUPY_CACHE_DIR=$(pwd)/cupy_cache/rank_$SLURM_PROCID; \
     nsys profile \
         --trace=nvtx,cuda,mpi \
         --mpi-impl=mpich \
+        --wait=primary \
         --sample=none \
         --force-overwrite=true \
         -o ${NSYS_REPORT_DIR}/${GT4PY_BUILD_CACHE_DIR}_rank%q{SLURM_PROCID} \
