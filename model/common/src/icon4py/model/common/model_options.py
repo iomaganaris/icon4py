@@ -15,6 +15,7 @@ from typing import Any
 import dace
 import gt4py.next as gtx
 import gt4py.next.typing as gtx_typing
+from dace.transformation.passes import move_array_out_of_kernel
 from gt4py.next import backend as gtx_backend
 from gt4py.next.program_processors.runners.dace import transformations as gtx_transformations
 
@@ -85,6 +86,30 @@ def _dace_remove_access_node_copies(sdfg: dace.SDFG) -> None:
         validate=False,
         validate_all=False,
     )
+
+
+def _dace_pool_arrays_moved_out_of_gpu_kernels(sdfg: dace.SDFG) -> None:
+    """Mark the kernel arrays DaCe moves to GPU memory for the memory pool.
+
+    When it generates the code, DaCe moves the Register arrays of a GPU kernel
+    that do not fit in registers (e.g. a vertical column per thread) to GPU
+    global memory, allocated with cudaMalloc and freed with cudaFree, which
+    synchronizes the device, each time their state runs. The moved array keeps
+    the pool flag, so DaCe allocates it with cudaMallocAsync in stream order
+    instead, and the pool keeps the memory for the next call. Only Register
+    arrays with a scope lifetime are marked: GT4Py leaves them out of the
+    external workspace, and DaCe would free a pooled persistent or external
+    array at every call. Arrays that become Register after this hook runs are
+    not marked.
+    """
+    register_limit = move_array_out_of_kernel.MoveArrayOutOfKernel().register_limit
+    for _, _, desc in sdfg.arrays_recursive():
+        if (
+            desc.storage == dace.StorageType.Register
+            and desc.lifetime == dace.AllocationLifetime.Scope
+            and move_array_out_of_kernel.is_move_candidate(desc, register_limit)
+        ):
+            desc.pool = True
 
 
 def _program_specific_dace_options(
@@ -191,6 +216,11 @@ def _device_specific_dace_options(
             optimization_args["blocking_only_if_independent_nodes"] = False
 
         _log_cuda_defaults(compute_capability, _block_2d, _block_1d, _blocking_size)
+
+        # Not measured on AMD GPUs, so the ROCm branch does not use it.
+        optimization_hooks[gtx_transformations.GT4PyAutoOptHook.AfterToGPU] = (
+            _dace_pool_arrays_moved_out_of_gpu_kernels
+        )
 
     if optimization_hooks:
         optimization_args["optimization_hooks"] = optimization_hooks

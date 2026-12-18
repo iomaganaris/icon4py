@@ -10,8 +10,11 @@ import types
 import typing
 import warnings
 
+import dace
 import gt4py.next as gtx
 import pytest
+from dace.transformation.passes import move_array_out_of_kernel
+from gt4py.next.program_processors.runners.dace import transformations as gtx_transformations
 
 from icon4py.model.common import (
     backend_configuration as backend_cfg,
@@ -238,6 +241,91 @@ def test_cuda_device_specific_options(
         assert optimization_args["blocking_only_if_independent_nodes"] is False
     else:
         assert "blocking_size" not in optimization_args
+
+
+@pytest.mark.parametrize("backend_config", [None, backend_cfg.BackendConfig(workspace_size=4096)])
+def test_cuda_options_pool_arrays_moved_out_of_gpu_kernels(
+    monkeypatch: pytest.MonkeyPatch, backend_config: backend_cfg.BackendConfig | None
+) -> None:
+    monkeypatch.setattr(model_options, "_cuda_compute_capability", lambda: (9, 0))
+
+    options = model_options._device_specific_dace_options(
+        model_backends.DeviceType.CUDA, backend_config
+    )
+
+    hooks = options["optimization_args"]["optimization_hooks"]
+    assert (
+        hooks[gtx_transformations.GT4PyAutoOptHook.AfterToGPU]
+        is model_options._dace_pool_arrays_moved_out_of_gpu_kernels
+    )
+
+
+def test_rocm_options_do_not_pool_arrays_moved_out_of_gpu_kernels() -> None:
+    options = model_options._device_specific_dace_options(
+        model_backends.DeviceType.ROCM, backend_cfg.BackendConfig(workspace_size=4096)
+    )
+
+    hooks = options["optimization_args"].get("optimization_hooks", {})
+    assert gtx_transformations.GT4PyAutoOptHook.AfterToGPU not in hooks
+
+
+def test_pool_hook_marks_scoped_register_arrays_too_large_for_registers() -> None:
+    sdfg = dace.SDFG("pool_moved_gpu_kernel_arrays")
+    sdfg.add_transient("large_register", (100,), dace.float64, storage=dace.StorageType.Register)
+    sdfg.add_transient("small_register", (3,), dace.float64, storage=dace.StorageType.Register)
+    sdfg.add_transient(
+        "persistent_register",
+        (100,),
+        dace.float64,
+        storage=dace.StorageType.Register,
+        lifetime=dace.AllocationLifetime.Persistent,
+    )
+    sdfg.add_transient(
+        "global_transient", (100,), dace.float64, storage=dace.StorageType.GPU_Global
+    )
+    sdfg.add_array("global_input", (100,), dace.float64, storage=dace.StorageType.GPU_Global)
+    inner = dace.SDFG("inner")
+    inner.add_transient(
+        "nested_large_register", (100,), dace.float64, storage=dace.StorageType.Register
+    )
+    inner.add_state("inner_state")
+    sdfg.add_state("outer_state").add_nested_sdfg(inner, {}, {})
+
+    model_options._dace_pool_arrays_moved_out_of_gpu_kernels(sdfg)
+
+    assert sdfg.arrays["large_register"].pool is True
+    assert inner.arrays["nested_large_register"].pool is True
+    assert sdfg.arrays["small_register"].pool is False
+    assert sdfg.arrays["persistent_register"].pool is False
+    assert sdfg.arrays["global_transient"].pool is False
+    assert sdfg.arrays["global_input"].pool is False
+
+
+def test_array_moved_out_of_gpu_kernel_keeps_pool_flag() -> None:
+    # The hook relies on DaCe's code generator keeping the flag when it moves the array.
+    sdfg = dace.SDFG("kernel_with_column")
+    sdfg.add_array("out", (10,), dace.float64, storage=dace.StorageType.GPU_Global)
+    sdfg.add_transient("column", (100,), dace.float64, storage=dace.StorageType.Register)
+    state = sdfg.add_state()
+    map_entry, map_exit = state.add_map(
+        "kernel", {"i": "0:10"}, schedule=dace.ScheduleType.GPU_Device
+    )
+    write = state.add_tasklet("write", {}, {"value"}, "value = 1.0")
+    read = state.add_tasklet("read", {"value"}, {"result"}, "result = value")
+    column = state.add_access("column")
+    state.add_nedge(map_entry, write, dace.Memlet())
+    state.add_edge(write, "value", column, None, dace.Memlet("column[0]"))
+    state.add_edge(column, None, read, "value", dace.Memlet("column[0]"))
+    state.add_memlet_path(
+        read, map_exit, state.add_access("out"), src_conn="result", memlet=dace.Memlet("out[i]")
+    )
+
+    model_options._dace_pool_arrays_moved_out_of_gpu_kernels(sdfg)
+    move_array_out_of_kernel.MoveArrayOutOfKernel().apply_pass(sdfg, {})
+
+    moved = sdfg.arrays["column"]
+    assert moved.storage == dace.StorageType.GPU_Global
+    assert moved.pool is True
 
 
 def _program_named(name: str) -> typing.Any:
