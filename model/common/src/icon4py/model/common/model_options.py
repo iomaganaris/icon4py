@@ -5,6 +5,7 @@
 #
 # Please, refer to the LICENSE file in the root directory.
 # SPDX-License-Identifier: BSD-3-Clause
+import copy
 import functools
 import logging
 import sys
@@ -15,7 +16,8 @@ from typing import Any
 import dace
 import gt4py.next as gtx
 import gt4py.next.typing as gtx_typing
-from dace.transformation.passes import move_array_out_of_kernel
+from dace.sdfg import graph as dace_graph
+from dace.transformation.passes import analysis as dace_analysis, move_array_out_of_kernel
 from gt4py.next import backend as gtx_backend
 from gt4py.next.program_processors.runners.dace import transformations as gtx_transformations
 
@@ -88,6 +90,92 @@ def _dace_remove_access_node_copies(sdfg: dace.SDFG) -> None:
     )
 
 
+def _move_map_write(
+    state: dace.SDFGState,
+    edge: dace_graph.MultiConnectorEdge[dace.Memlet],
+    dst: dace.nodes.AccessNode,
+) -> None:
+    """Make the map write 'edge' write into 'dst', data of the same shape."""
+    old_data = edge.data.data
+    for tree_edge in state.memlet_tree(edge):
+        if tree_edge.data.data == old_data:
+            tree_edge.data.data = dst.data
+    state.add_edge(edge.src, edge.src_conn, dst, None, edge.data)
+    state.remove_edge(edge)
+
+
+def _buffer_map_write(
+    sdfg: dace.SDFG,
+    state: dace.SDFGState,
+    edge: dace_graph.MultiConnectorEdge[dace.Memlet],
+) -> dace.nodes.AccessNode:
+    """Route the map write 'edge' through a new transient, return its node."""
+    node = edge.dst
+    subset = copy.deepcopy(edge.data.get_dst_subset(edge, state))
+    buffer_name, _ = sdfg.add_temp_transient_like(sdfg.arrays[node.data])
+    buffer = state.add_access(buffer_name)
+    _move_map_write(state, edge, buffer)
+    state.add_nedge(
+        buffer,
+        node,
+        dace.Memlet(data=buffer_name, subset=subset, other_subset=copy.deepcopy(subset)),
+    )
+    return buffer
+
+
+def _dace_replace_concat_where_copies(sdfg: dace.SDFG) -> None:
+    """Let GT4Py replace concat_where results that a map also writes into.
+
+    GT4Py lowers a 'concat_where' to a transient written by a copy per branch,
+    and replaces the reads of such a transient by reads of the branches, which
+    removes the copies, only when all its producers are access nodes. Its
+    initial simplification lets the map of a scalar branch write into the
+    transient directly, so the field branch keeps a full-size copy at every
+    call. For the single-use transients of the top-level states of 'sdfg'
+    (not of nested SDFGs) that copies and maps write, the hook routes the map
+    writes through new transients where GT4Py's check then accepts the
+    transient, and runs the replacement. It is meant to run at
+    'TopLevelDataFlowPost', right after GT4Py's own replacement, when the maps
+    are fused, so only the reads change: before the map fusion it changes the
+    fusion, and the rounding of the results. GT4Py documents that the access
+    node requirement might be lifted; the hook is then no longer needed.
+    """
+    single_use_data = dace_analysis.FindSingleUseData().apply_pass(sdfg, None)
+    for state in sdfg.states():
+        scope_dict = state.scope_dict()
+        for node in list(state.data_nodes()):
+            if (
+                scope_dict[node] is not None
+                or not sdfg.arrays[node.data].transient
+                or node.data not in single_use_data[sdfg]
+            ):
+                continue
+            in_edges = list(state.in_edges(node))
+            map_writes = [edge for edge in in_edges if isinstance(edge.src, dace.nodes.MapExit)]
+            copies = [edge for edge in in_edges if isinstance(edge.src, dace.nodes.AccessNode)]
+            if (
+                not map_writes
+                or not copies
+                or len(map_writes) + len(copies) != len(in_edges)
+                # The copy from a buffer covers the whole written subset.
+                or any(
+                    edge.data.is_empty() or edge.data.wcr is not None or edge.data.dynamic
+                    for edge in map_writes
+                )
+            ):
+                continue
+            buffers = [_buffer_map_write(sdfg, state, edge) for edge in map_writes]
+            if not gtx_transformations.gt_check_if_concat_where_node_is_replaceable(state, node):
+                for buffer in buffers:
+                    (write,) = state.in_edges(buffer)
+                    _move_map_write(state, write, node)
+                    state.remove_node(buffer)
+                    sdfg.remove_data(buffer.data)
+    gtx_transformations.gt_apply_concat_where_replacement_on_sdfg(
+        sdfg, single_use_data=single_use_data
+    )
+
+
 def _dace_pool_arrays_moved_out_of_gpu_kernels(sdfg: dace.SDFG) -> None:
     """Mark the kernel arrays DaCe moves to GPU memory for the memory pool.
 
@@ -138,15 +226,20 @@ def _program_specific_dace_options(
         descriptor["use_zero_origin"] = True
         optimization_args["vertical_split_allow_shared_output"] = True
         optimization_args["vertical_split_shared_output_dimension"] = dimension.KDim
-    # Splitting maps creates a deep copy of the nested SDFGs for every fragment,
-    # which makes the optimization and compilation very slow. Both tracer programs
-    # inline the vertical PPM flux kernel; on dace_cpu (MCH grid) this flag cuts their
-    # compile time from ~1100s to ~200s each.
+    # Both tracer programs inline the vertical PPM flux kernel.
     if program_name in (
         "compute_tracer_advection_after_horizontal_limiter",
         "compute_vertical_tracer_flux",
     ):
+        # Splitting maps creates a deep copy of the nested SDFGs for every fragment,
+        # which makes the optimization and compilation very slow; on dace_cpu (MCH
+        # grid) disabling it cuts their compile time from ~1100s to ~200s each.
         optimization_args["split_maps_with_nested_sdfg"] = False
+        # Removes the full-size copies of the input that their PPM flux makes into
+        # concat_where results; after the map fusion, to keep the results bitwise.
+        optimization_hooks[gtx_transformations.GT4PyAutoOptHook.TopLevelDataFlowPost] = (
+            _dace_replace_concat_where_copies
+        )
     if program_name == "graupel_run":
         optimization_args["fuse_tasklets"] = True
         if device != model_backends.DeviceType.ROCM:

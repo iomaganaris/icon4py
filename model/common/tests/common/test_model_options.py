@@ -6,12 +6,14 @@
 # Please, refer to the LICENSE file in the root directory.
 # SPDX-License-Identifier: BSD-3-Clause
 import functools
+import pathlib
 import types
 import typing
 import warnings
 
 import dace
 import gt4py.next as gtx
+import numpy as np
 import pytest
 from dace.transformation.passes import move_array_out_of_kernel
 from gt4py.next.program_processors.runners.dace import transformations as gtx_transformations
@@ -212,6 +214,27 @@ def test_fusion_can_be_disabled(program: str, flag: str) -> None:
 
 
 @pytest.mark.parametrize(
+    "program, expected_hook",
+    [
+        (
+            "compute_tracer_advection_after_horizontal_limiter",
+            model_options._dace_replace_concat_where_copies,
+        ),
+        ("compute_vertical_tracer_flux", model_options._dace_replace_concat_where_copies),
+        ("another_program", None),
+    ],
+)
+def test_tracer_ppm_programs_replace_concat_where_copies(
+    program: str, expected_hook: typing.Any
+) -> None:
+    options = model_options.get_dace_options(program, None)
+    hooks = options.get("optimization_args", {}).get("optimization_hooks", {})
+    assert hooks.get(gtx_transformations.GT4PyAutoOptHook.TopLevelDataFlowPost) is expected_hook
+    # Before the map fusion the hook changes the fusion, and the rounding of the results.
+    assert gtx_transformations.GT4PyAutoOptHook.TopLevelDataFlowPre not in hooks
+
+
+@pytest.mark.parametrize(
     "compute_capability, expected_block_size_2d, expected_blocking_size",
     [
         (None, (32, 8, 1), 0),
@@ -326,6 +349,104 @@ def test_array_moved_out_of_gpu_kernel_keeps_pool_flag() -> None:
     moved = sdfg.arrays["column"]
     assert moved.storage == dace.StorageType.GPU_Global
     assert moved.pool is True
+
+
+def _read_concat(state: dace.SDFGState, concat: dace.nodes.AccessNode, out: str) -> None:
+    """Add a map that reads 'concat' pointwise and writes twice the value into 'out'."""
+    sdfg = state.sdfg
+    n, k = sdfg.arrays[concat.data].shape
+    sdfg.add_array(out, (n, k), dace.float64)
+    state.add_mapped_tasklet(
+        f"read_into_{out}",
+        map_ranges={"i": f"0:{n}", "j": f"0:{k}"},
+        inputs={"value": dace.Memlet(data=concat.data, subset="i, j")},
+        code="result = 2.0 * value",
+        outputs={"result": dace.Memlet(data=out, subset="i, j")},
+        input_nodes={concat.data: concat},
+        external_edges=True,
+    )
+
+
+def _concat_where_sdfg() -> tuple[dace.SDFG, dace.SDFGState, dace.nodes.AccessNode]:
+    """The pattern of the PPM flux: 'concat' is 'a' shifted by a level, and 0 on the last."""
+    sdfg = dace.SDFG("concat_where")
+    sdfg.add_array("a", (5, 4), dace.float64)
+    sdfg.add_transient("concat", (5, 4), dace.float64)
+    state = sdfg.add_state()
+    concat = state.add_access("concat")
+    # The field branch, a copy.
+    state.add_nedge(
+        state.add_access("a"),
+        concat,
+        dace.Memlet(data="a", subset="0:5, 1:4", other_subset="0:5, 0:3"),
+    )
+    # The scalar branch, a map that writes into the result directly.
+    state.add_mapped_tasklet(
+        "write_zero",
+        map_ranges={"i": "0:5"},
+        inputs={},
+        code="value = 0.0",
+        outputs={"value": dace.Memlet(data="concat", subset="i, 3")},
+        output_nodes={"concat": concat},
+        external_edges=True,
+    )
+    return sdfg, state, concat
+
+
+def test_concat_where_copy_is_replaced_when_a_map_writes_the_other_branch(
+    tmp_path: pathlib.Path,
+) -> None:
+    sdfg, state, concat = _concat_where_sdfg()
+    _read_concat(state, concat, "out")
+    sdfg.validate()
+
+    model_options._dace_replace_concat_where_copies(sdfg)
+
+    sdfg.validate()
+    assert "concat" not in sdfg.arrays
+    assert not any(
+        isinstance(edge.src, dace.nodes.AccessNode) and isinstance(edge.dst, dace.nodes.AccessNode)
+        for edge in state.edges()
+        if edge.data.data == "a"
+    )
+    sdfg.build_folder = str(tmp_path)
+    a = np.random.default_rng(0).random((5, 4))
+    out = np.zeros((5, 4))
+    sdfg(a=a, out=out)
+    np.testing.assert_array_equal(out[:, :3], 2 * a[:, 1:])
+    np.testing.assert_array_equal(out[:, 3], 0)
+
+
+def test_concat_where_transient_used_twice_is_not_buffered() -> None:
+    sdfg, state, concat = _concat_where_sdfg()
+    _read_concat(state, concat, "out")
+    second_state = sdfg.add_state_after(state)
+    _read_concat(second_state, second_state.add_access("concat"), "out2")
+    sdfg.validate()
+    arrays_before = set(sdfg.arrays)
+
+    model_options._dace_replace_concat_where_copies(sdfg)
+
+    sdfg.validate()
+    assert set(sdfg.arrays) == arrays_before
+
+
+def test_concat_where_transient_with_unsupported_consumer_is_restored() -> None:
+    # GT4Py's replacement only handles consumers that read single elements.
+    sdfg, state, concat = _concat_where_sdfg()
+    sdfg.add_array("out", (5, 4), dace.float64)
+    state.add_nedge(concat, state.add_access("out"), dace.Memlet(data="concat", subset="0:5, 0:4"))
+    sdfg.validate()
+    arrays_before = set(sdfg.arrays)
+
+    model_options._dace_replace_concat_where_copies(sdfg)
+
+    sdfg.validate()
+    assert set(sdfg.arrays) == arrays_before
+    assert {type(edge.src) for edge in state.in_edges(concat)} == {
+        dace.nodes.AccessNode,
+        dace.nodes.MapExit,
+    }
 
 
 def _program_named(name: str) -> typing.Any:
