@@ -63,6 +63,12 @@ export FI_CXI_RX_MATCH_MODE=software
 export FI_MR_CACHE_MONITOR=disabled
 ```
 
+In a distributed run, also enlarge the cache of CUDA IPC handles that Cray MPICH keeps for the GPU-to-GPU transfers between the ranks of a node (50 by default). The halo exchanges use more buffers than that: in the warm bubble on a 100 m torus with 8 ranks on 2 nodes, the default made every time step reopen about 60 handles, and 1000 made a time step 10% faster:
+
+```bash
+export MPICH_GPU_IPC_CACHE_MAX_SIZE=1000
+```
+
 When NCCL is the GHEX communication backend, the CSCS documentation of the vCluster lists the NCCL variables to set as well.
 
 Compilers and libraries:
@@ -86,7 +92,7 @@ fi
 
 ### Beverin (MI300A)
 
-Set the MPI variables of Santis, then the following. They are for ROCm 7 and Cray MPICH 9 or later.
+Set the MPI variables of Santis (the size of the IPC cache is only measured on Santis), then the following. They are for ROCm 7 and Cray MPICH 9 or later.
 
 ```bash
 export CC="$(which gcc)"
@@ -202,6 +208,7 @@ export CUDA_BUFFER_PAGE_IN_THRESHOLD_MS=0.001
 export FI_CXI_SAFE_DEVMEM_COPY_THRESHOLD=0
 export FI_CXI_RX_MATCH_MODE=software
 export FI_MR_CACHE_MONITOR=disabled
+export MPICH_GPU_IPC_CACHE_MAX_SIZE=1000
 
 # Compilers and libraries of the uenv
 export CUDA_CACHE_DISABLE=1
@@ -235,7 +242,7 @@ export CONFIG=<PATH_TO_ICON4PY_DRIVER_CONFIG_FILE> # some *.yaml file
 export ICON_GRID=<PATH_TO_ICON_GRID_FILE>
 
 echo "Variables used for this run:"
-printenv | grep -E '^(SLURM_|ICON4PY_|GT4PY_|GHEX_|NCCL_|CUDA_|CUPY_|FI_)' | sort
+printenv | grep -E '^(SLURM_|ICON4PY_|GT4PY_|GHEX_|NCCL_|CUDA_|CUPY_|FI_|MPICH_)' | sort
 
 srun -u --cpus-per-task=$SLURM_CPUS_PER_TASK --cpu-bind=cores --gres-flags=allow-task-sharing \
     bash -c 'export CUPY_CACHE_DIR=$(pwd)/cupy_cache/rank_$SLURM_PROCID; export CUDA_VISIBLE_DEVICES=${SLURM_LOCALID}; echo "SLURM_LOCALID: ${SLURM_LOCALID}: GPU ${CUDA_VISIBLE_DEVICES}"; \
