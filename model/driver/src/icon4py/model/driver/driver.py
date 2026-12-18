@@ -239,33 +239,35 @@ class Icon4pyDriver:
                     f"\n"
                 )
 
-                self.model_time_variables.advance_simulation_datetime()
+                # one whole time step, up to the device sync and the substep adjustment
+                with self.timer_collection.step_timer:
+                    self.model_time_variables.advance_simulation_datetime()
 
-                if self.tendencies is not None:
-                    assert dycore_forcing is not None
-                    # the savepoints are stamped with the date of the end of their time step
-                    self.tendencies.update(
-                        forcing=dycore_forcing,
-                        at_datetime=self.model_time_variables.simulation_current_datetime,
+                    if self.tendencies is not None:
+                        assert dycore_forcing is not None
+                        # the savepoints are stamped with the date of the end of their time step
+                        self.tendencies.update(
+                            forcing=dycore_forcing,
+                            at_datetime=self.model_time_variables.simulation_current_datetime,
+                        )
+
+                    self._integrate_one_time_step(
+                        diffusion_diagnostic_state=diffusion_diagnostic_state,
+                        dycore_forcing=dycore_forcing,
+                        dycore_diagnostics=dycore_diagnostics,
+                        tracer_advection_diagnostic_state=tracer_advection_diagnostic_state,
+                        diagnostic_state=diagnostic_state,
+                        prognostic_states=prognostic_states,
+                        tracers=tracers,
+                        prep_adv=prep_adv,
                     )
+                    device_utils.sync(self._allocator)
 
-                self._integrate_one_time_step(
-                    diffusion_diagnostic_state=diffusion_diagnostic_state,
-                    dycore_forcing=dycore_forcing,
-                    dycore_diagnostics=dycore_diagnostics,
-                    tracer_advection_diagnostic_state=tracer_advection_diagnostic_state,
-                    diagnostic_state=diagnostic_state,
-                    prognostic_states=prognostic_states,
-                    tracers=tracers,
-                    prep_adv=prep_adv,
-                )
-                device_utils.sync(self._allocator)
+                    self.model_time_variables.is_first_step_in_simulation = False
 
-                self.model_time_variables.is_first_step_in_simulation = False
-
-                if self.config.nonhydrostatic is not None:
-                    assert dycore_diagnostics is not None
-                    self._adjust_ndyn_substeps_var(dycore_diagnostics)
+                    if self.config.nonhydrostatic is not None:
+                        assert dycore_diagnostics is not None
+                        self._adjust_ndyn_substeps_var(dycore_diagnostics)
 
                 if self.io_monitor is not None:
                     self._store_output(

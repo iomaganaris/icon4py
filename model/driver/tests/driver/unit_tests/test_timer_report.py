@@ -196,3 +196,64 @@ def test_report_is_logged_by_the_root_only(caplog: pytest.LogCaptureFixture) -> 
         )
 
     assert caplog.records == []
+
+
+def _with_steps(*step_times: float) -> driver_states._RankTimings:
+    return driver_states._RankTimings(samples={}, wall_time=10.0, step_times=list(step_times))
+
+
+def test_step_summary_skips_the_first_steps_and_takes_the_slowest_rank() -> None:
+    summary = driver_states._summarize_steps(
+        [
+            _with_steps(9.0, 9.0, 1.0, 2.0, 3.0),
+            _with_steps(9.0, 9.0, 2.0, 4.0, 6.0),
+            _with_steps(9.0, 9.0, 1.0, 1.0, 1.0),
+        ]
+    )
+
+    assert summary is not None
+    assert summary.rank == 1
+    assert summary.num_steps == 3
+    assert summary.median == 4.0
+    assert summary.p10 == pytest.approx(2.4)
+    assert summary.p90 == pytest.approx(5.6)
+    assert list(summary.all_steps) == [9.0, 9.0, 2.0, 4.0, 6.0]
+
+
+def test_step_summary_ties_go_to_the_lowest_rank() -> None:
+    summary = driver_states._summarize_steps(
+        [_with_steps(9.0, 9.0, 1.0, 3.0), _with_steps(9.0, 9.0, 2.0, 2.0)]
+    )
+
+    assert summary is not None
+    assert summary.rank == 0
+
+
+def test_step_summary_needs_two_steps_after_the_skipped_ones() -> None:
+    assert driver_states._summarize_steps([_with_steps(9.0, 9.0, 1.0)]) is None
+    assert driver_states._summarize_steps([driver_states._RankTimings({}, 1.0)]) is None
+
+
+def test_report_shows_the_time_steps(caplog: pytest.LogCaptureFixture) -> None:
+    timers = driver_states.TimerCollection(["solve_nh"])
+    for seconds in (5.0, 3.0, 1.0, 2.0, 3.0):
+        _record(timers.step_timer, seconds)
+
+    with caplog.at_level(logging.INFO, logger=driver_states.__name__):
+        timers.show_timer_report(
+            total_wall_time=20.0,
+            process_props=decomposition_defs.SingleNodeProcessProperties(),
+        )
+
+    assert (
+        "time per step after the first 2 steps (slowest rank r0, 3 steps): "
+        "median 2.00000000 s, p10 1.20000000 s, p90 2.80000000 s"
+    ) in caplog.messages
+    assert (
+        "time of every step on r0 (s): 5.000000 3.000000 1.000000 2.000000 3.000000"
+        in caplog.messages
+    )
+    # the time steps contain the other timers: they are not part of the timed share
+    assert "timed regions: 0.00% of wall time on average over the ranks; 100.00% untimed" in (
+        caplog.messages
+    )

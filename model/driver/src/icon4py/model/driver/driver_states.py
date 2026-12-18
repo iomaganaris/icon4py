@@ -13,7 +13,7 @@ import enum
 import functools
 import logging
 import statistics
-from typing import TYPE_CHECKING, NamedTuple
+from typing import TYPE_CHECKING, Final, NamedTuple
 
 import devtools
 
@@ -189,6 +189,11 @@ class DriverTimers(enum.Enum):
     OUTPUT_STORE = "output_store"
 
 
+#: Time steps at the start of the time loop left out of the time-step statistics of the
+#: timer report: they load the compiled programs and are slower than the following ones.
+SKIPPED_TIME_STEPS: Final = 2
+
+
 class _RankTimings(NamedTuple):
     """What one rank contributes to the timer report."""
 
@@ -196,6 +201,21 @@ class _RankTimings(NamedTuple):
     samples: dict[str, list[float]]
     #: wall-clock duration of the whole simulation on the rank, in seconds
     wall_time: float
+    #: wall-clock duration of every time step on the rank, in seconds
+    step_times: Sequence[float] = ()
+
+
+class _StepSummary(NamedTuple):
+    """Statistics of the time steps after the first ``SKIPPED_TIME_STEPS``, on the rank
+    with the largest median."""
+
+    rank: int
+    num_steps: int
+    median: float
+    p10: float
+    p90: float
+    #: every time step of that rank, the skipped ones included
+    all_steps: Sequence[float]
 
 
 class _RankValue(NamedTuple):
@@ -264,6 +284,53 @@ def _summarize_timers(per_rank: Sequence[_RankTimings]) -> _TimerSummary:
     )
 
 
+def _summarize_steps(per_rank: Sequence[_RankTimings]) -> _StepSummary | None:
+    """The statistics of the time steps after the first ``SKIPPED_TIME_STEPS`` on the rank
+    with the largest median of them (the lowest such rank on a tie).
+
+    ``None`` if a rank has fewer than two time steps after the skipped ones.
+    """
+    stable = [list(t.step_times[SKIPPED_TIME_STEPS:]) for t in per_rank]
+    if any(len(steps) < 2 for steps in stable):
+        return None
+    medians = [statistics.median(steps) for steps in stable]
+    rank = medians.index(max(medians))
+    deciles = statistics.quantiles(stable[rank], n=10, method="inclusive")
+    return _StepSummary(
+        rank=rank,
+        num_steps=len(stable[rank]),
+        median=medians[rank],
+        p10=deciles[0],
+        p90=deciles[-1],
+        all_steps=per_rank[rank].step_times,
+    )
+
+
+def _log_step_summary(per_rank: Sequence[_RankTimings]) -> None:
+    steps = _summarize_steps(per_rank)
+    if steps is None:
+        return
+    timer_report_log.info(
+        f"time per step after the first {SKIPPED_TIME_STEPS} steps (slowest rank "
+        f"r{steps.rank}, {steps.num_steps} steps): median {steps.median:.8f} s, "
+        f"p10 {steps.p10:.8f} s, p90 {steps.p90:.8f} s"
+    )
+    timer_report_log.info(
+        f"time of every step on r{steps.rank} (s): " + " ".join(f"{t:.6f}" for t in steps.all_steps)
+    )
+
+
+def _elapsed_times(timer: devtools.Timer) -> list[float]:
+    """The elapsed time of every call of ``timer``, in seconds; a call still running is
+    stopped now."""
+    times = []
+    for r in timer.results:
+        if not r.finish:
+            r.capture()
+        times.append(r.elapsed())
+    return times
+
+
 def _format_at_rank(rank_value: _RankValue) -> str:
     return f"{rank_value.value:.8f} (r{rank_value.rank})"
 
@@ -272,10 +339,14 @@ def _format_at_rank(rank_value: _RankValue) -> str:
 class TimerCollection:
     timer_names: dataclasses.InitVar[list[str]]
     timers: dict[str, devtools.Timer] = dataclasses.field(init=False)
+    #: times every time step as a whole; kept out of ``timers``, whose regions it
+    #: contains, so that the timed share of the wall time does not count them twice
+    step_timer: devtools.Timer = dataclasses.field(init=False)
 
     def __post_init__(self, timer_names: str | list[str]) -> None:
         self.timers = {}
         self.add_timers(timer_names)
+        self.step_timer = devtools.Timer("time_step", dp=6, verbose=False)
 
     def add_timers(self, timer_names: str | list[str]) -> None:
         for timer in timer_names:
@@ -302,15 +373,11 @@ class TimerCollection:
 
         The report goes to ``timer_report_log``, which is printed at every log level.
         """
-        samples = {}
-        for timer_name, timer in self.timers.items():
-            times = []
-            for r in timer.results:
-                if not r.finish:
-                    r.capture()
-                times.append(r.elapsed())
-            samples[timer_name] = times
-        timings = _RankTimings(samples=samples, wall_time=total_wall_time)
+        timings = _RankTimings(
+            samples={name: _elapsed_times(timer) for name, timer in self.timers.items()},
+            wall_time=total_wall_time,
+            step_times=_elapsed_times(self.step_timer),
+        )
         if process_props.is_single_rank():
             per_rank = [timings]
         else:
@@ -361,6 +428,7 @@ class TimerCollection:
                 f"timed regions: {summary.mean_timed_share:.2f}% of wall time on average over "
                 f"the ranks; {100 - summary.mean_timed_share:.2f}% untimed"
             )
+        _log_step_summary(per_rank)
         for row in summary.rows:
             if row.min_calls.value != row.max_calls.value:
                 timer_report_log.error(
