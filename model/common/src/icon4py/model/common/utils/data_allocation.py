@@ -243,6 +243,38 @@ def _domain(
     return dict(zip(dims, ((0, stop) for stop in _shape(grid, *dims, extend=extend)), strict=True))
 
 
+def _axes_in_memory_order(array: NDArray) -> tuple[int, ...]:
+    """Axes of `array` sorted by decreasing absolute stride."""
+    return tuple(sorted(range(array.ndim), key=lambda axis: abs(array.strides[axis]), reverse=True))
+
+
+def fill(array: NDArray, value: float) -> None:
+    """Set every element of `array` to `value`, in place.
+
+    Operates on the view of `array` in its memory order (the axes sorted by
+    decreasing absolute stride). CuPy's element-wise kernels give
+    consecutive threads consecutive elements of the last axis (C order),
+    whereas GT4Py's fields are horizontal-first: on the plain array of a
+    (cell, level) field consecutive threads touch elements a whole level
+    apart, on the view they touch contiguous memory. Only the order in which
+    the elements are visited changes.
+    """
+    axes = _axes_in_memory_order(array)
+    array.transpose(axes)[...] = value
+
+
+def add_in_place(target: NDArray, addend: NDArray) -> None:
+    """Add `addend`, of the dimensions of `target`, to `target` in place.
+
+    Operates on views in the memory order of `target`, for the reason given
+    in `fill`. `addend` is transposed with the axes of `target`, so the
+    result stays correct if the two layouts differ (then only the accesses
+    to `addend` are not contiguous).
+    """
+    axes = _axes_in_memory_order(target)
+    target.transpose(axes)[...] += addend.transpose(axes)
+
+
 def array_namespace(array: NDArray) -> ModuleType:
     """
     Returns the array namespace for a given array.

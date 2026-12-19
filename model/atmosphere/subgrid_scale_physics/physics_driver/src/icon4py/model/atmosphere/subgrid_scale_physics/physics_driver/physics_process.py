@@ -20,7 +20,7 @@ from icon4py.model.atmosphere.subgrid_scale_physics.physics_driver import (
 )
 from icon4py.model.common import component, quantity, state
 from icon4py.model.common.grid import base as base_grid
-from icon4py.model.common.utils import profiling
+from icon4py.model.common.utils import data_allocation as data_alloc, profiling
 
 
 if typing.TYPE_CHECKING:
@@ -70,7 +70,7 @@ class PhysicsProcess[I: state.State, O: state.State](
         # the process's `Update` state instead of the `Tendency` leaves of its `Output`.
         if not self.time_control.is_in_window(input.step_start):
             for field in state.fields(output, kind=quantity.Tendency).values():
-                field.ndarray[...] = 0.0  # type: ignore[index]
+                data_alloc.fill(field.ndarray, 0.0)
             return output
 
         # NOTE: different from ICON when the first step in the window does not compute, i.e. a

@@ -359,7 +359,7 @@ class PhysicsDriver(component.Component["PhysicsDriver.Input", "PhysicsDriver.Ou
     # each process declares.
     def _zero_accumulators(self) -> None:
         for accumulator in self.accumulators.values():
-            accumulator.ndarray[...] = 0.0  # type: ignore[index]
+            data_alloc.fill(accumulator.ndarray, 0.0)
 
     def _accumulate_tendencies(self, output: state.State) -> None:
         """
@@ -372,7 +372,7 @@ class PhysicsDriver(component.Component["PhysicsDriver.Input", "PhysicsDriver.Ou
                 accumulator = self.accumulators[field_.quantity] = field.zeros(
                     field_.quantity, self._grid, self._allocator
                 )
-            accumulator.ndarray[...] += field_.ndarray  # type: ignore[index]
+            data_alloc.add_in_place(accumulator.ndarray, field_.ndarray)
 
     def _update_state(
         self, pstate: physics_state.PhysicsState, output: state.State, dt_seconds: float
