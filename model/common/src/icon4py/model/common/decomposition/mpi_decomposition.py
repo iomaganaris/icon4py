@@ -56,6 +56,9 @@ except ImportError as e:
     import_error = e
 
 CommId = Union[int, "mpi4py.MPI.Comm", None]
+# the layout of a halo exchange: its dimension and, per exchanged array, the dtype and the shape
+# beyond the horizontal axis (see `_get_exchange_layout`)
+type _ExchangeLayout = tuple[gtx.Dimension, tuple[tuple[np.dtype, tuple[int, ...]], ...]]
 log = logging.getLogger(__name__)
 
 
@@ -208,6 +211,20 @@ class MPICommProcessProperties(decomp_defs.ProcessProperties):
         return self.comm.Get_size()
 
 
+def _get_exchange_layout(
+    dim: gtx.Dimension, fields: tuple[gtx.Field | data_alloc.NDArray, ...]
+) -> _ExchangeLayout:
+    """Return the layout of a halo exchange: what fixes GHEX's buffer sizes.
+
+    The layout is the dimension, which fixes the halo points shared with each
+    neighbour, and, per exchanged array in order, its dtype and its shape
+    beyond the horizontal axis. The horizontal extent of the arrays does not
+    enter.
+    """
+    arrays = (field.ndarray if isinstance(field, gtx.Field) else field for field in fields)
+    return dim, tuple((array.dtype, array.shape[1:]) for array in arrays)
+
+
 class GHexMultiNodeExchange(decomp_defs.ExchangeRuntime):
     def __init__(
         self,
@@ -227,11 +244,33 @@ class GHexMultiNodeExchange(decomp_defs.ExchangeRuntime):
         log.info(f"domain descriptors for dimensions {self._domain_descriptors.keys()} initialized")
         self._patterns = {dim: self._create_pattern(dim) for dim in dims.horizontal_dims()}
         log.info(f"patterns for dimensions {self._patterns.keys()} initialized ")
-        self._comm = make_communication_object(self._context)
+        self._communication_objects: dict[_ExchangeLayout, Any] = {}
 
         self._applied_patterns_cache: dict = {}
 
-        log.info("communication object initialized")
+        log.info("communication object cache initialized")
+
+    def _get_communication_object(self, layout: _ExchangeLayout) -> Any:
+        """Return the GHEX communication object for `layout`, made on first use.
+
+        GHEX reallocates a neighbour's message buffer whenever an exchange
+        needs a different size than the previous one on the same communication
+        object. With one object per layout every buffer keeps its size, so the
+        time loop makes no device allocations (a cudaFree synchronizes the
+        device) and the neighbours' MPI IPC handles to the buffers stay valid.
+
+        All objects share the MPI communicator, the exchanges of a dimension
+        share their message tags, and GHEX refuses a second unfinished exchange
+        only on the same object: exchanges of a dimension that overlap must be
+        started in the same order on every rank.
+        """
+        try:
+            return self._communication_objects[layout]
+        except KeyError:
+            communication_object = make_communication_object(self._context)
+            log.debug(f"communication object for layout {layout} created")
+            self._communication_objects[layout] = communication_object
+            return communication_object
 
     def _domain_descriptor_info(self, descr: DomainDescriptor) -> str:
         return f" domain_descriptor=[id='{descr.domain_id()}', size='{descr.size()}', inner_size='{descr.inner_size()}' (halo size='{descr.size() - descr.inner_size()}')"
@@ -329,12 +368,13 @@ class GHexMultiNodeExchange(decomp_defs.ExchangeRuntime):
         )
 
         applied_patterns = [self._get_applied_pattern(dim, f) for f in fields]
+        communication_object = self._get_communication_object(_get_exchange_layout(dim, fields))
         if not ghex.__config__["gpu"]:
             # No GPU support fall back to the regular exchange function.
-            handle = self._comm.exchange(applied_patterns)
+            handle = communication_object.exchange(applied_patterns)
         else:
             assert stream is not None
-            handle = self._comm.schedule_exchange(
+            handle = communication_object.schedule_exchange(
                 patterns=applied_patterns,
                 stream=stream,
             )

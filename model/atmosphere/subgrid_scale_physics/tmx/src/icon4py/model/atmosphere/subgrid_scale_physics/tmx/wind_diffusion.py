@@ -231,7 +231,7 @@ class WindDiffusion:
             new_w=new_state.w,
             dtime=dtime,
         )
-        # one exchange in flight at a time: GHEX refuses a second on the same communicator
+        # one exchange in flight at a time: exchanges of a dimension share their MPI tags
         u_v_exchange.finish()
         self._exchange.exchange(dims.CellDim, new_state.w)
 
