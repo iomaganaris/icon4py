@@ -234,6 +234,28 @@ def test_tracer_ppm_programs_replace_concat_where_copies(
     assert gtx_transformations.GT4PyAutoOptHook.TopLevelDataFlowPre not in hooks
 
 
+@pytest.mark.parametrize("program", sorted(model_options._GPU_MAXNREG_BY_PROGRAM))
+def test_register_limited_programs_get_their_gpu_register_cap(program: str) -> None:
+    cuda_options = model_options._program_specific_dace_options(
+        program, model_backends.DeviceType.CUDA
+    )
+    assert (
+        cuda_options["optimization_args"]["gpu_maxnreg"]
+        == model_options._GPU_MAXNREG_BY_PROGRAM[program]
+    )
+    rocm_options = model_options._program_specific_dace_options(
+        program, model_backends.DeviceType.ROCM
+    )
+    assert "gpu_maxnreg" not in rocm_options.get("optimization_args", {})
+
+
+def test_other_programs_get_no_gpu_register_cap() -> None:
+    options = model_options._program_specific_dace_options(
+        "another_program", model_backends.DeviceType.CUDA
+    )
+    assert "gpu_maxnreg" not in options.get("optimization_args", {})
+
+
 @pytest.mark.parametrize(
     "compute_capability, expected_block_size_2d, expected_blocking_size",
     [

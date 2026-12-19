@@ -11,7 +11,7 @@ import logging
 import sys
 import warnings
 from collections.abc import Callable
-from typing import Any
+from typing import Any, Final
 
 import dace
 import gt4py.next as gtx
@@ -200,6 +200,23 @@ def _dace_pool_arrays_moved_out_of_gpu_kernels(sdfg: dace.SDFG) -> None:
             desc.pool = True
 
 
+# The register caps (DaCe's `gpu_maxnreg`, which applies to every GPU kernel of a program) of the
+# programs whose hottest kernels are limited by their registers per thread: with fewer registers,
+# more blocks fit on an SM and hide more memory latency, while too few make kernels spill. Each cap
+# is the best of a sweep of caps with the program's stencil test on a GH200 (for the two PPM
+# programs, with the after-limiter test: they share the vertical PPM flux kernel). Measured only on
+# GH200; AMD GPUs keep their defaults.
+_GPU_MAXNREG_BY_PROGRAM: Final[dict[str, int]] = {
+    "compute_tracer_advection_after_horizontal_limiter": 64,
+    "compute_vertical_tracer_flux": 64,
+    "compute_tracer_advection_before_horizontal_limiter": 32,
+    "compute_velocity_advection_in_corrector_step": 40,
+    "compute_horizontal_velocity_quantities_and_fluxes": 48,
+    "compute_shear_and_viscosity_diagnostics": 48,
+    "interpolate_vn_tendency_to_cells_and_update_uv": 40,
+}
+
+
 def _program_specific_dace_options(
     program_name: str, device: model_backends.DeviceType | None
 ) -> model_backends.BackendDescriptor:
@@ -245,6 +262,9 @@ def _program_specific_dace_options(
         if device != model_backends.DeviceType.ROCM:
             optimization_args["gpu_maxnreg"] = 80
             optimization_args["gpu_block_size_2d"] = (64, 6)
+
+    if device != model_backends.DeviceType.ROCM and program_name in _GPU_MAXNREG_BY_PROGRAM:
+        optimization_args["gpu_maxnreg"] = _GPU_MAXNREG_BY_PROGRAM[program_name]
 
     if optimization_hooks:
         optimization_args["optimization_hooks"] = optimization_hooks
