@@ -235,6 +235,50 @@ def test_tracer_ppm_programs_replace_concat_where_copies(
 
 
 @pytest.mark.parametrize(
+    "program, device, expected_maxnreg",
+    [
+        pytest.param(
+            "compute_tracer_advection_after_horizontal_limiter",
+            model_backends.DeviceType.CUDA,
+            64,
+            id="after-horizontal-limiter-cuda",
+        ),
+        pytest.param(
+            "compute_vertical_tracer_flux",
+            model_backends.DeviceType.CUDA,
+            64,
+            id="vertical-flux-cuda",
+        ),
+        pytest.param(
+            "compute_tracer_advection_after_horizontal_limiter",
+            model_backends.DeviceType.ROCM,
+            None,
+            id="after-horizontal-limiter-rocm",
+        ),
+        pytest.param(
+            "compute_vertical_tracer_flux",
+            model_backends.DeviceType.ROCM,
+            None,
+            id="vertical-flux-rocm",
+        ),
+        pytest.param(
+            "another_program",
+            model_backends.DeviceType.CUDA,
+            None,
+            id="other-program-cuda",
+        ),
+    ],
+)
+def test_tracer_ppm_programs_limit_gpu_registers(
+    program: str,
+    device: model_backends.DeviceType,
+    expected_maxnreg: int | None,
+) -> None:
+    options = model_options._program_specific_dace_options(program, device)
+    assert options.get("optimization_args", {}).get("gpu_maxnreg") == expected_maxnreg
+
+
+@pytest.mark.parametrize(
     "compute_capability, expected_block_size_2d, expected_blocking_size",
     [
         (None, (32, 8, 1), 0),

@@ -240,6 +240,12 @@ def _program_specific_dace_options(
         optimization_hooks[gtx_transformations.GT4PyAutoOptHook.TopLevelDataFlowPost] = (
             _dace_replace_concat_where_copies
         )
+        if device != model_backends.DeviceType.ROCM:
+            # The vertical PPM flux kernel needs 110 registers per thread, so only 2 blocks
+            # of 256 threads fit per SM; capping at 64 registers fits 4 blocks and is ~30%
+            # faster on GH200, while fewer registers spill and are slower. Measured only
+            # on NVIDIA.
+            optimization_args["gpu_maxnreg"] = 64
     if program_name == "graupel_run":
         optimization_args["fuse_tasklets"] = True
         if device != model_backends.DeviceType.ROCM:
